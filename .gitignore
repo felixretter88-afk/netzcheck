@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+
+# Reports zeigen dein Netzwerk, nicht hochladen
+report*.html
+report*.json
