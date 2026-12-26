@@ -50,4 +50,4 @@ python -m unittest -v
 
 ## Lizenz
 
-MIT, siehe [LICENSE](LICENSE).
+MIT, siehe [LICENSE](LICENSE). Erstellt mit Hilfe von Claude.
