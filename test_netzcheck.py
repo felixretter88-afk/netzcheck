@@ -180,16 +180,21 @@ class ReportTests(unittest.TestCase):
 class ViewTests(unittest.TestCase):
     def test_guesses_kind(self):
         cases = [
-            ("192.168.0.2", "drucker.local", set(), "printer"),
-            ("192.168.0.2", "mein-nas.fritz.box", {445}, "storage"),
-            ("192.168.0.2", "ananas.local", {445}, "unknown"),
-            ("192.168.0.2", "", {631}, "printer"),
-            ("192.168.0.1", "", {53, 80}, "router"),
-            ("127.0.0.1", "", {53}, "computer"),
+            ("drucker.local", set(), False, "printer"),
+            ("mein-nas.fritz.box", {445}, False, "storage"),
+            ("ananas.local", {445}, False, "unknown"),
+            ("PS5-123", set(), False, "console"),
+            ("", {631}, False, "printer"),
+            ("", {53, 80}, False, "router"),
+            ("", {53}, True, "computer"),
         ]
-        for host, name, ports, kind in cases:
+        for name, ports, own, kind in cases:
             with self.subTest(name=name, ports=ports):
-                self.assertEqual(netzcheck.kind_of(host, name, ports), kind)
+                self.assertEqual(netzcheck.kind_of(name, ports, own), kind)
+
+    def test_every_kind_has_an_icon(self):
+        for kind in netzcheck.KINDS:
+            self.assertIn(kind, netzcheck.ICONS)
 
     def test_every_service_has_a_text(self):
         for service in [*netzcheck.SERVICES, "unbekannt"]:
@@ -199,8 +204,75 @@ class ViewTests(unittest.TestCase):
         self.assertIn("Keine offenen Ports gefunden", netzcheck.render_html([], "192.168.0.0/24", "heute"))
 
 
+class DeviceTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.file = Path(folder.name) / "namen.json"
+        patch = mock.patch.object(netzcheck, "NAMES_FILE", self.file)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_reads_neighbor_lists(self):
+        texts = {
+            "Linux": "IP address  HW type  Flags  HW address  Mask  Device\n"
+            "192.168.0.1  0x1  0x2  3c:a6:2f:00:11:22  *  wlan0\n192.168.0.9  0x1  0x0  00:00:00:00:00:00  *  wlan0\n",
+            "Windows": "Schnittstelle: 192.168.0.5 --- 0x4\n  Internetadresse  Physische Adresse  Typ\n"
+            "  192.168.0.1           3c-a6-2f-00-11-22     dynamisch\n  192.168.0.255  ff-ff-ff-ff-ff-ff  statisch\n"
+            "  224.0.0.22  01-00-5e-00-00-16  statisch\n",
+            "macOS": "? (192.168.0.1) at 3c:a6:2f:0:11:22 on en0 ifscope [ethernet]\n? (192.168.0.9) at (incomplete) on en0\n",
+        }
+        for system, text in texts.items():
+            with self.subTest(system=system):
+                self.assertEqual(netzcheck.parse_neighbors(text), {"192.168.0.1": "3c:a6:2f:00:11:22"})
+
+    def test_shows_device_without_open_ports(self):
+        macs = {"192.168.0.7": "3c:a6:2f:00:11:22", "10.0.0.1": "3c:a6:2f:00:11:23"}
+        devices = netzcheck.find_devices([("192.168.0.1", 80)], ["192.168.0.1", "192.168.0.7", "192.168.0.8"], macs, "192.168.0.8")
+        self.assertEqual([d["host"] for d in devices], ["192.168.0.1", "192.168.0.7", "192.168.0.8"])
+        results = netzcheck.add_details([("192.168.0.1", 80)], details=False)
+        page = netzcheck.render_html(results, "192.168.0.0/24", "heute", devices=devices)
+        self.assertIn("3 Geräte", page)
+        self.assertIn("Hier ist nichts offen", page)
+        self.assertIn("Dieser PC", page)
+
+    def test_remembers_names(self):
+        devices = netzcheck.find_devices([], ["192.168.0.7"], {"192.168.0.7": "3c:a6:2f:00:11:22"})
+        netzcheck.save_label("3c:a6:2f:00:11:22", "Mamas Handy", "phone")
+        netzcheck.apply_labels(devices)
+        self.assertEqual((devices[0]["label"], devices[0]["kind"]), ("Mamas Handy", "phone"))
+        netzcheck.save_label("3c:a6:2f:00:11:22", "", "")
+        self.assertEqual(netzcheck.load_labels(), {})
+
+    def test_keeps_broken_names_file(self):
+        self.file.write_text("kaputt", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            netzcheck.save_label("x", "Name", "")
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "kaputt")
+
+    def test_marks_new_devices(self):
+        devices = netzcheck.find_devices([], ["192.168.0.7", "192.168.0.8"], {"192.168.0.7": "aa", "192.168.0.8": "bb"})
+        old = {"hosts": {"192.168.0.7", "192.168.0.8"}, "seen": {"aa"}}
+        netzcheck.mark_new_devices(devices, old)
+        self.assertEqual([d["new"] for d in devices], [False, True])
+        self.assertEqual([d["group"] for d in netzcheck.group_devices([], devices)], ["neu", "nichts"])
+        netzcheck.mark_new_devices(devices, {**old, "seen": None})  # Report aus einer älteren Version
+        self.assertEqual([d["new"] for d in devices], [False, False])
+
+
 class WebTests(unittest.TestCase):
     def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for name, value in {
+            "NAMES_FILE": Path(folder.name) / "namen.json",
+            "neighbors": lambda: {"192.168.0.7": "3c:a6:2f:00:11:22"},
+            "own_ip": lambda: None,
+            "get_name": lambda host: "",
+        }.items():
+            patch = mock.patch.object(netzcheck, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.server = netzcheck.create_server()
         self.address = f"127.0.0.1:{self.server.server_port}"
         thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -264,6 +336,17 @@ class WebTests(unittest.TestCase):
         self.ask("/api/start", options)
         self.wait()
         self.assertEqual(self.server.job.closed, [("127.0.0.1", fake.port)])
+
+    def test_rename(self):
+        with mock.patch.object(netzcheck, "is_open", lambda *_: False):
+            self.ask("/api/start", {"target": "192.168.0.0/28", "ports": "custom", "custom": "80"})
+            self.wait()
+        status, text, _ = self.ask("/api/name", {"host": "192.168.0.7", "name": " <b>Mamas\nHandy ", "kind": "phone"})
+        self.assertEqual(status, 200)
+        self.assertIn("&lt;b&gt;Mamas Handy", json.loads(text)["html"])
+        self.assertNotIn("<b>Mamas", json.loads(text)["html"])
+        self.assertEqual(self.ask("/api/name", {"host": "192.168.0.9", "name": "x", "kind": ""})[0], 404)
+        self.assertEqual(self.ask("/api/name", {"host": "192.168.0.7", "name": "x", "kind": "quatsch"})[0], 400)
 
     def test_cancel(self):
         def slow(*_):

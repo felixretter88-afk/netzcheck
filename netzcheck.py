@@ -11,8 +11,10 @@ import json
 import re
 import secrets
 import socket
+import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -25,6 +27,9 @@ ALLOWED_NETWORKS = [
     ipaddress.IPv4Network(net)
     for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")
 ]
+
+NAMES_FILE = Path.home() / ".netzcheck.json"
+MAX_NAME = 40
 
 RISKS = ("hoch", "mittel", "niedrig")
 
@@ -140,6 +145,105 @@ def get_name(host):
         return ""
 
 
+def own_ip():
+    """Die eigene Adresse im Heimnetz. Ein UDP-"connect" wählt nur den Weg, es wird nichts gesendet."""
+    for probe in ("10.255.255.254", "192.168.255.254", "172.31.255.254"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((probe, 9))
+                ip = sock.getsockname()[0]
+        except OSError:
+            continue
+        address = ipaddress.IPv4Address(ip)
+        if not address.is_loopback and any(address in net for net in ALLOWED_NETWORKS):
+            return ip
+    return None
+
+
+def parse_neighbors(text):
+    """Liest IP und MAC aus der Nachbarliste von Linux, Windows oder macOS."""
+    found = {}
+    pattern = r"(\d+\.\d+\.\d+\.\d+)\)?\s+(?:at\s+|0x\w+\s+0x\w+\s+)?((?:[0-9a-fA-F]{1,2}[:-]){5}[0-9a-fA-F]{1,2})\b"
+    for ip, mac in re.findall(pattern, text):
+        parts = [int(part, 16) for part in re.split("[:-]", mac)]
+        if any(parts) and not parts[0] & 1:  # keine leeren, Rundruf- oder Gruppenadressen
+            found[ip] = ":".join(f"{part:02x}" for part in parts)
+    return found
+
+
+def neighbors():
+    """Geräte, die der eigene PC gerade im Netz gesehen hat, auch ohne offene Ports."""
+    try:
+        text = Path("/proc/net/arp").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        try:
+            text = subprocess.run(
+                ["arp", "-a"] if sys.platform == "win32" else ["arp", "-an"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout.decode("ascii", "replace")
+        except (OSError, subprocess.SubprocessError):
+            return {}
+    return parse_neighbors(text)
+
+
+def get_names(hosts):
+    with ThreadPoolExecutor(max_workers=50) as pool:
+        return dict(zip(hosts, pool.map(get_name, hosts)))
+
+
+def device_key(device):
+    """Woran ein Gerät wiedererkannt wird: an der MAC, sonst an der IP."""
+    return device["mac"] or device["host"]
+
+
+def find_devices(found, hosts, macs, own=None, names=None):
+    """Alle Geräte im geprüften Bereich: mit offenen Ports, aus der Nachbarliste und der eigene PC."""
+    allowed, names = set(hosts), names or {}
+    seen = {host for host, _ in found} | (set(macs) & allowed) | ({own} & allowed)
+    return [
+        {"host": host, "mac": macs.get(host, ""), "name": names.get(host, ""), "label": "", "kind": "",
+         "own": host == own or host.startswith("127."), "new": False}
+        for host in sorted(seen, key=ipaddress.IPv4Address)
+    ]
+
+
+def load_labels():
+    """Die selbst vergebenen Namen. Fehlt die Datei, gibt es noch keine."""
+    try:
+        data = json.loads(NAMES_FILE.read_text(encoding="utf-8"))
+        return {
+            str(key): {"name": str(entry["name"])[:MAX_NAME], "kind": entry["kind"] if entry["kind"] in KINDS else ""}
+            for key, entry in data["names"].items()
+        }
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError(f"Die Datei mit deinen Namen ist nicht lesbar: {NAMES_FILE}") from None
+
+
+def save_label(key, name, kind):
+    """Merkt sich Name und Art eines Geräts, beides leer löscht den Eintrag."""
+    labels = load_labels()
+    if name or kind:
+        labels[key] = {"name": name, "kind": kind}
+    else:
+        labels.pop(key, None)
+    temporary = NAMES_FILE.with_name(NAMES_FILE.name + ".neu")
+    temporary.write_text(json.dumps({"names": labels}, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(NAMES_FILE)
+
+
+def apply_labels(devices):
+    try:
+        labels = load_labels()
+    except ValueError:
+        labels = {}
+    for device in devices:
+        entry = labels.get(device_key(device), {"name": "", "kind": ""})
+        device["label"], device["kind"] = entry["name"], entry["kind"]
+
+
 def read_banner(host, port, timeout):
     """Liest, womit sich ein Dienst meldet. Webserver werden kurz angefragt."""
     try:
@@ -177,15 +281,12 @@ def identify(text):
     return service, "".join(char for char in info if char.isprintable())[:80]
 
 
-def add_details(found, timeout=0.5, details=True):
+def add_details(found, timeout=0.5, details=True, names=None):
     """Ergänzt offene Ports um Name, Dienst, Risiko und Hinweis, Wichtiges zuerst."""
-    names, banners = {}, [""] * len(found)
+    names, banners = names or {}, [""] * len(found)
     if details and found:
-        hosts = sorted({host for host, _ in found})
         with ThreadPoolExecutor(max_workers=50) as pool:
-            name_results = pool.map(get_name, hosts)
             banners = list(pool.map(lambda job: read_banner(*job, timeout), found))
-            names = dict(zip(hosts, name_results))
 
     results = []
     for (host, port), text in zip(found, banners):
@@ -212,7 +313,9 @@ def parse_report(text, label):
     """Liest einen früheren JSON-Report aus einem Text und prüft, ob er brauchbar ist."""
     try:
         data = json.loads(text)
+        seen = {str(d["mac"] or d["host"]) for d in data["devices"]} if "devices" in data else None
         return {
+            "seen": seen,
             "hosts": set(parse_target(data["target"])),
             "ports": {int(port) for port in data["ports"]},
             "open": {(str(ipaddress.IPv4Address(r["host"])), int(r["port"])) for r in data["results"]},
@@ -251,7 +354,8 @@ def compare(results, hosts, ports, old):
 # Alles, was aus dem Netzwerk kommt (Namen, Antworten), läuft durch esc().
 # ----------------------------------------------------------------------------
 
-GROUPS = {"hoch": "Gleich ansehen", "mittel": "Bei Gelegenheit prüfen", "niedrig": "Unauffällig"}
+GROUPS = {"hoch": "Gleich ansehen", "neu": "Neu im Netz", "mittel": "Bei Gelegenheit prüfen", "niedrig": "Unauffällig", "nichts": "Nichts offen"}
+GROUP_ORDER = tuple(GROUPS)
 
 # Dienst -> (kurz für die Liste, Überschrift, was das ist, was du tun kannst)
 TEXTS = {
@@ -396,6 +500,10 @@ KINDS = {
     "tv": "Fernseher",
     "storage": "Speicher",
     "phone": "Handy",
+    "tablet": "Tablet",
+    "console": "Spielkonsole",
+    "speaker": "Lautsprecher",
+    "smarthome": "Smart-Home-Gerät",
     "computer": "Computer",
     "unknown": "Unbekanntes Gerät",
 }
@@ -404,6 +512,10 @@ NAME_HINTS = (
     ("router", ("router", "fritz", "gateway", "speedport", "openwrt")),
     ("tv", ("tv", "fernseher", "smarttv", "bravia", "chromecast", "firetv", "appletv")),
     ("storage", ("nas", "diskstation", "synology", "qnap", "speicher")),
+    ("tablet", ("ipad", "tablet")),
+    ("console", ("playstation", "xbox", "nintendo", "ps4", "ps5")),
+    ("speaker", ("sonos", "echo", "homepod", "alexa")),
+    ("smarthome", ("shelly", "tasmota", "philips-hue", "hue")),
     ("phone", ("iphone", "android", "galaxy", "pixel", "handy")),
     ("computer", ("pc", "laptop", "notebook", "desktop", "macbook", "imac", "thinkpad")),
 )
@@ -418,6 +530,11 @@ ICONS = {
     "phone": '<rect x="6" y="2" width="12" height="20" rx="2" ry="2"/><path d="M12 18h.01"/>',
     "computer": '<path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"/><path d="M20.054 15.987H3.946"/>',
     "unknown": '<circle cx="12" cy="12" r="10"/><path d="M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5"/><path d="M12 17h.01"/>',
+    "tablet": '<rect width="16" height="20" x="4" y="2" rx="2" ry="2"/><line x1="12" x2="12.01" y1="18" y2="18"/>',
+    "console": '<line x1="6" x2="10" y1="11" y2="11"/><line x1="8" x2="8" y1="9" y2="13"/><line x1="15" x2="15.01" y1="12" y2="12"/><line x1="18" x2="18.01" y1="10" y2="10"/><path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59l-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258q-.01-.075-.017-.151A4 4 0 0 0 17.32 5"/>',
+    "speaker": '<rect width="16" height="20" x="4" y="2" rx="2"/><path d="M12 6h.01"/><circle cx="12" cy="14" r="4"/><path d="M12 14h.01"/>',
+    "smarthome": '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/>',
+    "edit": '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
     "back": '<path d="m15 18-6-6 6-6"/>',
     "again": '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
     "more": '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
@@ -437,12 +554,12 @@ def icon(name):
     return f'<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">{ICONS[name]}</svg>'
 
 
-def kind_of(host, name, ports):
+def kind_of(name, ports, own=False):
     """Schätzt die Art des Geräts aus Name und offenen Ports."""
-    if host.startswith("127."):
+    if own:
         return "computer"
     # Der Teil nach dem ersten Punkt gehört meist zum Netz (z. B. "fritz.box"), nicht zum Gerät
-    words = re.split(r"[^a-z]+", name.lower().split(".")[0])
+    words = re.split(r"[^a-z0-9]+", name.lower().split(".")[0])
     for kind, hints in NAME_HINTS:
         if any(word == hint or (len(hint) > 4 and hint in word) for word in words for hint in hints):
             return kind
@@ -455,24 +572,21 @@ def kind_of(host, name, ports):
     return "unknown"
 
 
-def title_of(host, name, kind):
-    if host.startswith("127."):
-        return "Dieser PC"
-    return name.split(".")[0] or KINDS[kind]
-
-
-def group_devices(results):
-    """Fasst die Ergebnisse pro Gerät zusammen, das Wichtigste zuerst."""
-    devices = {}
+def group_devices(results, devices=()):
+    """Ordnet jedem Gerät seine offenen Ports zu, das Wichtigste zuerst."""
+    by_host = {}
     for r in results:
-        devices.setdefault(r["host"], []).append(r)
+        by_host.setdefault(r["host"], []).append(r)
+    if not devices:
+        devices = find_devices([(host, 0) for host in by_host], by_host, {}, names={r["host"]: r["name"] for r in results})
     grouped = []
-    for host, items in devices.items():
-        items.sort(key=lambda r: (RISKS.index(r["risk"]), r["port"]))
-        name = next((r["name"] for r in items if r["name"]), "")
-        kind = kind_of(host, name, {r["port"] for r in items})
-        grouped.append((host, name, kind, items))
-    grouped.sort(key=lambda d: (RISKS.index(d[3][0]["risk"]), ipaddress.IPv4Address(d[0])))
+    for device in devices:
+        items = sorted(by_host.get(device["host"], []), key=lambda r: (RISKS.index(r["risk"]), r["port"]))
+        kind = device["kind"] or kind_of(device["name"], {r["port"] for r in items}, device["own"])
+        title = device["label"] or ("Dieser PC" if device["own"] else device["name"].split(".")[0] or KINDS[kind])
+        group = items[0]["risk"] if items else "neu" if device["new"] else "nichts"
+        grouped.append({**device, "kind": kind, "chosen": device["kind"], "title": title, "group": group, "items": items})
+    grouped.sort(key=lambda d: (GROUP_ORDER.index(d["group"]), ipaddress.IPv4Address(d["host"])))
     return grouped
 
 
@@ -480,22 +594,36 @@ def text_of(r):
     return TEXTS.get(r["service"], TEXTS["unbekannt"])
 
 
-def render_device(host, name, kind, items):
+def render_device(device, app=False):
     """Die rechte Seite: ein Gerät, zuerst verständlich, Technik zum Aufklappen."""
-    top, rest = items[0], items[1:]
-    title = title_of(host, name, kind)
-    label = f"{esc(KINDS[kind])}, " if name and not host.startswith("127.") else ""
+    host, name, kind, items = device["host"], device["name"], device["kind"], device["items"]
+    top, rest = (items[0], items[1:]) if items else (None, [])
+    label = f"{esc(KINDS[kind])}, " if device["title"] != KINDS[kind] and not device["own"] else ""
+    rename = ""
+    if app and not host.startswith("127."):
+        rename = (
+            f'<button type="button" class="quiet rename" data-act="rename" data-host="{esc(host)}" data-name="{esc(device["label"])}" '
+            f'data-kind="{esc(device["chosen"])}">{icon("edit")}Benennen</button>'
+        )
     out = [
         f'<section class="device" id="g-{esc(host)}" tabindex="-1">',
         f'<button type="button" class="quiet back">{icon("back")}Alle Geräte</button>',
-        f'<p class="which">{icon(kind)}<span>{esc(title)}<small>{label}{esc(host)}</small></span></p>',
+        f'<p class="which">{icon(kind)}<span>{esc(device["title"])}<small>{label}{esc(host)}</small></span>{rename}</p>',
     ]
-    if top["risk"] == "niedrig":
-        out.append('<h1>Sieht unauffällig aus</h1><p class="why">Offen ist nur, was meistens harmlos ist.</p>')
+    arrived = " Beim letzten Mal war das Gerät noch nicht im Netz." if device["new"] else ""
+    if not items:
+        out.append(
+            f'<h1>Hier ist nichts offen</h1><p class="why">Das Gerät ist im Netz, hat bei den geprüften Ports aber nichts angeboten.{arrived}</p>'
+        )
+        if device["new"]:
+            out.append("<h2>Was du tun kannst</h2><ol><li>Überlegen, ob du das Gerät kennst. Dann gib ihm am besten einen Namen.</li>"
+                       "<li>Kennst du es nicht, das WLAN-Passwort am Router ändern.</li></ol>")
+    elif top["risk"] == "niedrig":
+        out.append('<h1>Sieht unauffällig aus</h1><p class="why">Offen ist nur, was meistens harmlos ist.' + arrived + "</p>")
         rest = items
     else:
         _, headline, what, steps = text_of(top)
-        new = " Beim letzten Mal war das noch nicht offen." if top["new"] else ""
+        new = arrived or (" Beim letzten Mal war das noch nicht offen." if top["new"] else "")
         out.append(f'<h1>{esc(headline)}</h1><p class="why">{esc(what)}{new}</p><h2>Was du tun kannst</h2>')
         out.append("<ol>" + "".join(f"<li>{esc(step)}</li>" for step in steps) + "</ol>")
     if rest:
@@ -513,17 +641,26 @@ def render_device(host, name, kind, items):
         f'<td>{esc(r["banner"] or ("Dienst erkannt" if r["confirmed"] else "nur nach der Portnummer geschätzt"))}</td></tr>'
         for r in sorted(items, key=lambda r: r["port"])
     )
-    full = f"<p>Voller Name: {esc(name)}</p>" if name else ""
+    full = f"<p>Name im Netz: {esc(name)}</p>" if name else ""
+    if device["mac"]:
+        random = int(device["mac"][:2], 16) & 2
+        full += f'<p>MAC-Adresse: {esc(device["mac"])}{" (zufällig vergeben, wie bei vielen Handys)" if random else ""}</p>'
+    if not items and not full:
+        return "".join(out) + "</section>"
+    table = (
+        '<div class="scroll"><table><thead><tr><th>Port</th><th>Dienst</th><th>Risiko</th><th>Antwort</th></tr></thead>'
+        f"<tbody>{rows}</tbody></table></div>"
+    ) if items else ""
     out.append(
-        f'<details class="tech"><summary><span>Technische Details</span></summary>{full}<div class="scroll"><table>'
-        f"<thead><tr><th>Port</th><th>Dienst</th><th>Risiko</th><th>Antwort</th></tr></thead><tbody>{rows}</tbody></table></div></details></section>"
+        f'<details class="tech"><summary><span>Technische Details</span></summary>{full}{table}</details></section>'
     )
     return "".join(out)
 
 
-def render_body(results, target, created, closed=(), checked=None, compared=False, app=False):
+def render_body(results, target, created, closed=(), checked=None, compared=False, devices=(), app=False):
     """Geräteliste links, Erklärung rechts. app=True ergänzt die Knöpfe der Oberfläche."""
-    devices = group_devices(results)
+    complete = any(device["mac"] for device in devices)
+    devices = group_devices(results, devices)
     heading = plural(len(devices), "Gerät", "Geräte") if devices else "Nichts offen"
     tools = ""
     if app:
@@ -538,17 +675,18 @@ def render_body(results, target, created, closed=(), checked=None, compared=Fals
         )
     out = [f'<div class="result"><nav class="side" aria-label="Geräte"><header><strong>{esc(heading)}</strong><span>{tools}</span></header>']
     last = None
-    for host, name, kind, items in devices:
-        top = items[0]
-        if top["risk"] != last:
-            last = top["risk"]
-            out.append(f"<h2>{GROUPS[last]}</h2>")
-        below = host if last == "niedrig" else text_of(top)[0]
-        if last != "niedrig" and not name:
-            below = f"{host}, {below}"
-        new = " (neu)" if any(r["new"] for r in items) else ""
+    for device in devices:
+        host, group = device["host"], device["group"]
+        if group != last:
+            last = group
+            out.append(f"<h2>{GROUPS[group]}</h2>")
+        below = host
+        if group in ("hoch", "mittel"):
+            known = device["label"] or device["name"] or device["own"]
+            below = ("" if known else f"{host}, ") + text_of(device["items"][0])[0]
+        new = " (neu)" if (device["new"] and group != "neu") or any(r["new"] for r in device["items"]) else ""
         out.append(
-            f'<a class="dev {esc(last)}" href="#g-{esc(host)}">{icon(kind)}<span><b>{esc(title_of(host, name, kind))}</b>'
+            f'<a class="dev {esc(group)}" href="#g-{esc(host)}">{icon(device["kind"])}<span><b>{esc(device["title"])}</b>'
             f"<small>{esc(below)}{new}</small></span></a>"
         )
     if compared:
@@ -558,10 +696,12 @@ def render_body(results, target, created, closed=(), checked=None, compared=Fals
         else:
             out.append('<p class="closed">Nichts</p>')
     amount = f"{plural(checked[0], 'Adresse', 'Adressen')} mit je {plural(checked[1], 'Port', 'Ports')} geprüft.<br>" if checked else ""
-    hint = "Geräte ohne offene Ports erscheinen hier nicht.<br>" if devices else ""
+    hint = ""
+    if devices and not str(target).startswith("127."):
+        hint = "Schlafende Geräte können fehlen.<br>" if complete else "Geräte ohne offene Ports erscheinen hier nicht.<br>"
     out.append(f"<footer>{hint}{amount}{esc(target)}, {esc(created)}</footer></nav><main>")
     if devices:
-        out.extend(render_device(*device) for device in devices)
+        out.extend(render_device(device, app) for device in devices)
     else:
         out.append(
             '<section class="device on empty"><h1>Keine offenen Ports gefunden</h1>'
@@ -625,6 +765,7 @@ small { font-size: 13.5px; color: var(--soft); }
 .device + .device { margin-top: 72px; }
 .back { display: none; }
 .which { display: flex; gap: 13px; align-items: center; line-height: 1.35; font-weight: 540; }
+.rename { margin-left: 8px; }
 .which small { display: block; font-weight: 450; font-variant-numeric: tabular-nums; }
 .device h1 { font-size: 32px; line-height: 1.2; letter-spacing: -.022em; font-weight: 580; margin-top: 26px; max-width: 19em; text-wrap: balance; }
 .empty h1 { margin-top: 0; }
@@ -667,13 +808,13 @@ td { color: var(--text); overflow-wrap: anywhere; }
   .side { position: static; height: auto; min-height: 0; border: 0; overflow: visible; }
   .js .device:not(.on) { display: block; }
   .device { break-inside: avoid; }
-  .back, .tech { display: none !important; }
+  .back, .tech, .rename { display: none !important; }
 }
 """
 
 RESULT_JS = """
 document.documentElement.classList.add('js');
-function initResult(root) {
+function initResult(root, host) {
   const links = Array.from(root.querySelectorAll('.dev'));
   const box = root.querySelector('.result');
   const part = link => document.getElementById(link.getAttribute('href').slice(1));
@@ -694,7 +835,7 @@ function initResult(root) {
     box.classList.remove('open');
     links.find(link => link.hasAttribute('aria-current')).focus();
   }));
-  if (links.length) show(links[0]); else box.classList.add('open', 'nothing');
+  if (links.length) show(links.find(link => link.getAttribute('href') === '#g-' + host) || links[0]); else box.classList.add('open', 'nothing');
 }
 """
 
@@ -715,14 +856,14 @@ def document(title, body, script, css, head=""):
     )
 
 
-def render_html(results, target, created, closed=(), checked=None, compared=False):
+def render_html(results, target, created, closed=(), checked=None, compared=False, devices=()):
     """Baut den Report als eigenständige HTML-Seite."""
     script = RESULT_JS + "initResult(document);\n"
     policy = (
         f"default-src 'none'; style-src {csp_hash(CSS)}; script-src {csp_hash(script)}; "
         "base-uri 'none'; form-action 'none'"
     )
-    body = render_body(results, target, created, closed, checked, compared)
+    body = render_body(results, target, created, closed, checked, compared, devices)
     head = f'<meta http-equiv="Content-Security-Policy" content="{policy}">\n'
     return document(f"netzcheck Report für {target}", body, script, CSS, head)
 
@@ -758,6 +899,10 @@ legend { padding: 0; font-weight: 560; margin-bottom: 4px; }
 .choice input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--text); }
 .text { width: 100%; min-height: 44px; padding: 0 12px; margin-top: 4px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg); }
 .text::placeholder { color: var(--soft); opacity: 1; }
+.pair { display: flex; gap: 8px; margin-top: 24px; }
+dialog .pair .main { margin: 0; flex: 1; }
+select { font: inherit; color: inherit; }
+.field-label { display: block; margin-top: 18px; font-weight: 560; }
 dialog .done { position: sticky; bottom: -26px; margin: 12px -26px -26px; padding: 14px 26px 26px; background: var(--side); }
 .done .main { width: 100%; }
 @media (max-width: 760px) {
@@ -871,7 +1016,7 @@ function describe(state) {
   $('lead').textContent = state.phase === 'cancelling' ? 'Wird abgebrochen.'
     : state.phase === 'details' ? 'Alles durchgesehen. Jetzt noch Namen und Dienste.'
     : bad ? (bad === 1 ? 'Eines davon solltest du dir gleich ansehen.' : bad + ' davon solltest du dir gleich ansehen.')
-    : byHost ? 'Jeder Punkt ist eine Adresse. Wo etwas offen ist, erscheint das Gerät.'
+    : byHost ? 'Jeder Punkt ist eine Adresse. Wo ein Gerät ist, erscheint ein Symbol.'
     : 'Die Punkte stehen für die geprüften Ports.';
   const done = byHost ? Math.floor(state.done / state.ports) : state.done;
   $('count').textContent = done + ' von ' + (byHost ? state.hosts + ' Adressen' : state.total + ' Ports');
@@ -897,6 +1042,9 @@ async function poll() {
     if (risk === 'hoch') device.risk = risk;
     devices.set(host, device);
   });
+  state.quiet.forEach(([host, index, kind]) => {
+    if (state.hosts >= 8 && !devices.has(host)) devices.set(host, { index, kind, risk: '' });
+  });
   seen += state.found.length;
   describe(state);
   if (state.phase === 'error') { toast(state.error, true); return start(); }
@@ -912,10 +1060,10 @@ async function poll() {
   timer = setTimeout(poll, 250);
 }
 
-function fill(html) {
+function fill(html, host) {
   const page = new DOMParser().parseFromString(html, 'text/html');
   $('output').replaceChildren(...page.body.childNodes);
-  initResult($('output'));
+  initResult($('output'), host);
 }
 
 async function showResult() {
@@ -940,7 +1088,7 @@ function start() {
   const where = new FormData($('form')).get('where');
   const target = choice().target;
   $('title').textContent = where === 'home' ? 'Heimnetz prüfen' : where === 'self' ? 'Diesen PC prüfen' : (target || 'Netz') + ' prüfen';
-  $('lead').textContent = 'netzcheck sieht nach, welche Geräte in deinem Netz etwas offen haben, und sagt dir, was du tun kannst.';
+  $('lead').textContent = 'netzcheck sieht nach, welche Geräte in deinem Netz sind und ob bei einem etwas offen steht.';
   $('where').textContent = target || 'Netz wählen';
   build(254);
   mode('start');
@@ -989,15 +1137,34 @@ async function quit() {
   } catch (error) { toast(error.message, true); }
 }
 
+let renaming = '';
+function rename(button) {
+  renaming = button.dataset.host;
+  $('nameText').value = button.dataset.name;
+  $('nameKind').value = button.dataset.kind;
+  $('nameDialog').returnValue = '';
+  $('nameDialog').showModal();
+  $('nameText').select();
+}
+$('nameDialog').addEventListener('close', async () => {
+  if ($('nameDialog').returnValue !== 'save') return;
+  try {
+    const answer = await api('name', { host: renaming, name: $('nameText').value, kind: $('nameKind').value });
+    fill(answer.html, renaming);
+    document.querySelector('.result').classList.add('open');
+  } catch (error) { toast(error.message, true); }
+});
+$('nameCancel').addEventListener('click', () => $('nameDialog').close());
+
 const actions = {
-  again: begin, home: start, quit,
+  again: () => begin(), home: () => start(), quit, rename,
   html: () => save('html'), json: () => save('json'), compare: () => $('compare').click()
 };
 document.addEventListener('click', event => {
   const button = event.target.closest('[data-act]');
   const menu = document.querySelector('.menu[open]');
   if (menu && (button || !menu.contains(event.target))) menu.open = false;
-  if (button) actions[button.dataset.act]();
+  if (button) actions[button.dataset.act](button);
 });
 document.addEventListener('keydown', event => {
   const menu = document.querySelector('.menu[open]');
@@ -1042,6 +1209,7 @@ $('compare').addEventListener('change', async event => {
 def app_page(known_ports):
     """Die eine Seite der Oberfläche. Sie enthält noch keine Daten und keinen Schlüssel."""
     icons = "".join(f'<template id="i-{kind}">{icon(kind)}</template>' for kind in KINDS)
+    options = "".join(f'<option value="{kind}">{esc(label)}</option>' for kind, label in KINDS.items() if kind != "unknown")
     body = f"""<button type="button" class="quiet quit" id="quit" data-act="quit">Beenden</button>
 <section class="screen" id="scan">
 <noscript><p>Für die Oberfläche brauchst du JavaScript. Ohne geht es im Terminal: python netzcheck.py 127.0.0.1</p></noscript>
@@ -1073,6 +1241,12 @@ def app_page(known_ports):
 <label class="choice"><input type="checkbox" name="details" checked><span>Namen und Dienste erkennen</span></label>
 <label class="choice"><input type="checkbox" name="slow"><span>Länger auf Antwort warten<small>Hilft bei langsamem WLAN</small></span></label></fieldset>
 <div class="done"><button class="main">Fertig</button></div></form></dialog>
+<dialog id="nameDialog" aria-labelledby="nameTitle"><form method="dialog"><h2 id="nameTitle">Gerät benennen</h2>
+<label class="field-label" for="nameText">Name</label>
+<input class="text" id="nameText" maxlength="{MAX_NAME}" placeholder="Mamas Handy" autocomplete="off">
+<label class="field-label" for="nameKind">Art</label>
+<select class="text" id="nameKind"><option value="">Automatisch erkennen</option>{options}</select>
+<div class="pair"><button class="main" value="save">Speichern</button><button type="button" class="main plain" id="nameCancel">Abbrechen</button></div></form></dialog>
 {icons}"""
     return document("netzcheck", body, APP_JS, APP_CSS, '<link rel="icon" href="data:,">\n')
 
@@ -1099,18 +1273,9 @@ RUNNING = ("scan", "details", "cancelling")
 
 
 def own_network():
-    """Schlägt das eigene /24 vor. Ein UDP-"connect" wählt nur den Weg, es wird nichts gesendet."""
-    for probe in ("10.255.255.254", "192.168.255.254", "172.31.255.254"):
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.connect((probe, 9))
-                ip = sock.getsockname()[0]
-        except OSError:
-            continue
-        address = ipaddress.IPv4Address(ip)
-        if not address.is_loopback and any(address in net for net in ALLOWED_NETWORKS):
-            return str(ipaddress.IPv4Network(f"{ip}/24", strict=False))
-    return None
+    """Schlägt das eigene /24 vor."""
+    ip = own_ip()
+    return str(ipaddress.IPv4Network(f"{ip}/24", strict=False)) if ip else None
 
 
 class ApiError(Exception):
@@ -1134,6 +1299,7 @@ class Job:
         self.target = self.created = self.error = ""
         self.compared = False
         self.index, self.open_ports = {}, {}
+        self.macs, self.labels, self.devices, self.own = {}, {}, [], None
         self.previous = None
 
     def start(self, options):
@@ -1169,6 +1335,7 @@ class Job:
                 self.previous = {
                     "hosts": set(hosts), "ports": set(ports),
                     "open": {(r["host"], r["port"]) for r in self.results},
+                    "seen": {device_key(device) for device in self.devices},
                 }
             self.number += 1
             self.cancel = threading.Event()
@@ -1178,7 +1345,12 @@ class Job:
             self.found, self.results, self.closed = [], [], []
             self.error, self.compared = "", False
             self.index = {host: i for i, host in enumerate(hosts)}
-            self.open_ports = {}
+            self.open_ports, self.macs, self.devices = {}, {}, []
+            self.own = own_ip()
+            try:
+                self.labels = load_labels()
+            except ValueError:
+                self.labels = {}
             details = options.get("details") is not False
             self.thread = threading.Thread(target=self.work, args=(timeout, details), daemon=True)
             self.thread.start()
@@ -1186,9 +1358,21 @@ class Job:
     def work(self, timeout, details):
         cancel = self.cancel
 
-        def progress(done, _total):
-            if not cancel.is_set():  # nach dem Abbrechen wird nichts mehr geprüft
-                self.done = done
+        looked = [0.0]
+
+        def look_around():
+            """Merkt sich laufend, wer im Netz ist, weil Geräte aus der Nachbarliste wieder verschwinden."""
+            macs = {host: mac for host, mac in neighbors().items() if host in self.index}
+            with self.lock:
+                self.macs.update(macs)
+
+        def progress(done, total):
+            if cancel.is_set():  # nach dem Abbrechen wird nichts mehr geprüft
+                return
+            self.done = done
+            if total > 1 and time.monotonic() - looked[0] > 1.5:
+                look_around()
+                looked[0] = time.monotonic()
 
         def on_open(job):
             with self.lock:
@@ -1204,14 +1388,19 @@ class Job:
                 with self.lock:
                     if not cancel.is_set():
                         self.phase = "details"
-                results = add_details(found, timeout, details=details)
+                look_around()
+                hosts = [device["host"] for device in find_devices(found, self.hosts, self.macs, self.own)]
+                names = get_names(hosts) if details else {}
+                results = add_details(found, timeout, details, names)
+                devices = find_devices(found, self.hosts, self.macs, self.own, names)
             with self.lock:
                 if cancel.is_set():
                     self.phase = "cancelled"
                 else:
-                    self.results = results
+                    self.results, self.devices = results, devices
                     if self.previous:
                         self.closed = compare(results, self.hosts, self.ports, self.previous)
+                        mark_new_devices(devices, self.previous)
                         self.compared = True
                     self.created = datetime.now().strftime("%d.%m.%Y %H:%M")
                     self.phase = "done"
@@ -1226,13 +1415,33 @@ class Job:
                 self.cancel.set()
                 self.phase = "cancelling"
 
+    def live_kind(self, host):
+        chosen = self.labels.get(self.macs.get(host) or host, {}).get("kind")
+        return chosen or kind_of("", self.open_ports.get(host, set()), host == self.own or host.startswith("127."))
+
+    def rename(self, host, name, kind):
+        if not isinstance(name, str) or not isinstance(kind, str) or (kind and kind not in KINDS):
+            raise ApiError("Ungültiger Name")
+        name = " ".join("".join(char if char.isprintable() else " " for char in name).split())[:MAX_NAME]
+        with self.lock:
+            self.finished()
+            device = next((device for device in self.devices if device["host"] == host), None)
+            if device is None:
+                raise ApiError("Das Gerät gibt es in diesem Ergebnis nicht", 404)
+            try:
+                save_label(device_key(device), name, kind)
+            except (OSError, ValueError) as error:
+                raise ApiError(f"Der Name konnte nicht gespeichert werden. {error}", 500) from None
+
     def status(self, after):
         with self.lock:
             entries = []
             for host, port in self.found[after:]:
                 risk = KNOWN_PORTS.get(port, UNKNOWN)[1]
-                entries.append([host, self.index[host], kind_of(host, "", self.open_ports[host]), risk])
+                entries.append([host, self.index[host], self.live_kind(host), risk])
+            quiet = [host for host in {*self.macs, self.own} if host in self.index and host not in self.open_ports]
             return {
+                "quiet": [[host, self.index[host], self.live_kind(host)] for host in quiet],
                 "number": self.number,
                 "phase": self.phase,
                 "target": self.target,
@@ -1252,8 +1461,9 @@ class Job:
         with self.lock:
             self.finished()
             checked = (len(self.hosts), len(self.ports))
+            apply_labels(self.devices)
             return render_body(
-                self.results, self.target, self.created, self.closed, checked, self.compared, app=True
+                self.results, self.target, self.created, self.closed, checked, self.compared, self.devices, app=True
             )
 
     def compare(self, text):
@@ -1268,6 +1478,7 @@ class Job:
             if not old["hosts"] & set(self.hosts) or not old["ports"] & set(self.ports):
                 raise ApiError("Der alte Report hat keine gemeinsamen Adressen und Ports mit dieser Prüfung")
             self.closed = compare(self.results, self.hosts, self.ports, old)
+            mark_new_devices(self.devices, old)
             self.compared = True
 
     def export(self, kind):
@@ -1275,11 +1486,11 @@ class Job:
             self.finished()
             stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
             if kind == "json":
-                content = report_json(self.results, self.target, self.created, self.ports)
+                content = report_json(self.results, self.target, self.created, self.ports, self.devices)
             elif kind == "html":
                 checked = (len(self.hosts), len(self.ports))
                 content = render_html(
-                    self.results, self.target, self.created, self.closed, checked, self.compared
+                    self.results, self.target, self.created, self.closed, checked, self.compared, self.devices
                 )
             else:
                 raise ApiError("Unbekanntes Format")
@@ -1378,6 +1589,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/compare":
             job.compare(data.get("report"))
             return {"html": job.body()}
+        elif self.path == "/api/name":
+            job.rename(data.get("host"), data.get("name"), data.get("kind"))
+            return {"html": job.body()}
         elif self.path == "/api/export":
             return job.export(data.get("format"))
         elif self.path == "/api/quit":
@@ -1423,7 +1637,7 @@ def run_app(port=0, open_browser=webbrowser.open):
 # Kommandozeile
 # ----------------------------------------------------------------------------
 
-def print_results(results, closed, compared):
+def print_results(results, closed, compared, devices=()):
     """Gibt die Ergebnisse im Terminal aus."""
     for r in results:
         device = f"{r['host']} ({r['name']})" if r["name"] else r["host"]
@@ -1432,6 +1646,11 @@ def print_results(results, closed, compared):
         if r["banner"]:
             print(f"    Meldet sich als: {r['banner']}")
         print(f"    {r['note']}")
+    quiet = [device for device in group_devices(results, devices) if not device["items"]]
+    if quiet:
+        print("\nIm Netz, aber nichts offen:")
+        for device in quiet:
+            print(f"    {device['host']:<15}  {device['title']}{' (neu)' if device['new'] else ''}")
     counts = ", ".join(f"{sum(r['risk'] == risk for r in results)} {risk}" for risk in RISKS)
     print(f"\nFertig, offene Ports: {len(results)} (Risiko: {counts})")
     if compared:
@@ -1448,8 +1667,16 @@ def check_limits(hosts, ports, timeout):
         raise ValueError("Timeout muss zwischen 0 und 60 Sekunden liegen")
 
 
-def report_json(results, target, created, ports):
-    data = {"target": target, "created": created, "ports": ports, "results": results}
+def mark_new_devices(devices, old):
+    """Markiert Geräte, die beim letzten Mal nicht da waren. Ältere Reports kennen keine Geräte."""
+    for device in devices:
+        device["new"] = (
+            old["seen"] is not None and device["host"] in old["hosts"] and device_key(device) not in old["seen"]
+        )
+
+
+def report_json(results, target, created, ports, devices=()):
+    data = {"target": target, "created": created, "ports": ports, "results": results, "devices": list(devices)}
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
@@ -1486,16 +1713,22 @@ def main(argv=None):
     print(f"Prüfe {len(hosts)} Adresse(n) mit je {len(ports)} Port(s) ...")
     progress = show_progress if sys.stderr.isatty() else None
     found = scan(hosts, ports, args.timeout, progress=progress)
-    results = add_details(found, args.timeout, details=not args.fast)
+    macs, own = neighbors(), own_ip()
+    names = {} if args.fast else get_names([device["host"] for device in find_devices(found, hosts, macs, own)])
+    results = add_details(found, args.timeout, not args.fast, names)
+    devices = find_devices(found, hosts, macs, own, names)
+    apply_labels(devices)
     closed = compare(results, hosts, ports, old) if old else []
-    print_results(results, closed, compared=bool(old))
+    if old:
+        mark_new_devices(devices, old)
+    print_results(results, closed, bool(old), devices)
 
     if args.output:
         created = datetime.now().strftime("%d.%m.%Y %H:%M")
         if args.output.suffix.lower() == ".json":
-            content = report_json(results, args.target, created, ports)
+            content = report_json(results, args.target, created, ports, devices)
         else:
-            content = render_html(results, args.target, created, closed, (len(hosts), len(ports)), bool(old))
+            content = render_html(results, args.target, created, closed, (len(hosts), len(ports)), bool(old), devices)
         try:
             args.output.write_text(content, encoding="utf-8")
         except OSError as error:

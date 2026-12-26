@@ -14,10 +14,12 @@ Ich habe dieses Projekt gewählt weil es mir selber weiterhilfen wird im Leben.
 
 ## Was es kann
 
+- Findet auch Geräte ohne offene Ports
+- Merkt sich eigene Namen wie „Mamas Handy“
 - Zeigt Gerätenamen, wenn das Netzwerk welche liefert, und schätzt sonst die Art des Geräts
 - Erkennt SSH, HTTP, FTP, SMTP, POP3, IMAP und VNC an ihrer Antwort
 - Teilt offene Ports in hohes, mittleres und niedriges Risiko ein
-- Vergleicht mit einem früheren Report und zeigt, was neu offen oder geschlossen ist
+- Vergleicht mit einem früheren Report und zeigt, welche Geräte und Ports neu sind
 
 ## Verwendung
 
@@ -59,11 +61,15 @@ Das Tool versucht, zu jedem Port eine normale TCP-Verbindung aufzubauen. Klappt 
 ## Grenzen
 
 - Nur TCP und IPv4, kein UDP
-- Geräte ohne offene Ports werden nicht angezeigt
+- Schlafende Geräte können fehlen, und Geräte ohne offene Ports findet es nur im eigenen Netz
 - Meldet sich ein Dienst nicht, wird er nur aus der Portnummer abgeleitet
 - Das Risiko ist eine grobe Einschätzung nach Dienst, keine Sicherheitsprüfung
 - Firewalls oder ein zu kurzer Timeout können offene Ports verbergen
 - Höchstens 1024 Adressen und 500.000 Prüfungen pro Durchlauf
+
+## Deine Daten
+
+Die Namen liegen nur auf deinem PC in der Datei `.netzcheck.json` in deinem Benutzerordner. Gespeicherte Reports enthalten IP- und MAC-Adressen, lade sie also nicht öffentlich hoch.
 
 ## Nur mit Erlaubnis
 
