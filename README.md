@@ -1,12 +1,21 @@
-#Einleitung
-
-Ich habe dieses Projekt gewählt weil es mir selber weiterhilfen wird im Leben. 
-
 # netzcheck
 
-Findet offene TCP-Ports im eigenen Netzwerk, erklärt kurz, was dahintersteckt, und schreibt auf Wunsch einen Report als HTML oder JSON.
+[![Tests](https://github.com/felixretter88-afk/netzcheck/actions/workflows/tests.yml/badge.svg)](https://github.com/felixretter88-afk/netzcheck/actions/workflows/tests.yml)
+
+Findet offene TCP-Ports im eigenen Netzwerk, erkennt Dienste, bewertet das Risiko und schreibt auf Wunsch einen Report als HTML oder JSON.
 
 Braucht nur Python 3.9 oder neuer, keine weiteren Pakete.
+
+## Einleitung
+
+Ich habe dieses Projekt gewählt weil es mir selber weiterhilfen wird im Leben.
+
+## Was es kann
+
+- Zeigt Gerätenamen, wenn das Netzwerk welche liefert
+- Erkennt SSH, HTTP, FTP, SMTP, POP3, IMAP und VNC an ihrer Antwort
+- Teilt offene Ports in hohes, mittleres und niedriges Risiko ein
+- Vergleicht mit einem früheren Report und zeigt, was neu offen oder geschlossen ist
 
 ## Verwendung
 
@@ -14,11 +23,15 @@ Braucht nur Python 3.9 oder neuer, keine weiteren Pakete.
 # Eigenen PC prüfen
 python netzcheck.py 127.0.0.1
 
-# Heimnetz prüfen und Report speichern
+# Heimnetz prüfen und Report zum Anschauen speichern
 python netzcheck.py 192.168.0.0/24 -o report.html
 
 # Bestimmte Ports prüfen
 python netzcheck.py 192.168.0.10 -p 22,80,8000-8010
+
+# Stand merken und später vergleichen
+python netzcheck.py 192.168.0.0/24 -o report-alt.json
+python netzcheck.py 192.168.0.0/24 -c report-alt.json
 ```
 
 | Option | Bedeutung |
@@ -26,17 +39,20 @@ python netzcheck.py 192.168.0.10 -p 22,80,8000-8010
 | `-p`, `--ports` | Ports oder Bereiche, sonst 20 bekannte Ports |
 | `-t`, `--timeout` | Wartezeit pro Port in Sekunden, Standard 0.5 |
 | `-o`, `--output` | Report speichern, Endung `.html` oder `.json` |
+| `-c`, `--compare` | Mit einem früheren JSON-Report vergleichen |
+| `--fast` | Ohne Gerätenamen und Diensterkennung |
 
 ## So funktioniert es
 
-Das Tool versucht, zu jedem Port eine normale TCP-Verbindung aufzubauen. Klappt das, ist der Port offen. Damit es schnell geht, laufen bis zu 100 Versuche gleichzeitig.
+Das Tool versucht, zu jedem Port eine normale TCP-Verbindung aufzubauen. Klappt das, ist der Port offen. Bis zu 100 Versuche laufen gleichzeitig. Danach liest es bei den offenen Ports, womit sich der Dienst meldet. Nur typische Web-Ports werden dafür kurz angefragt.
 
 ## Grenzen
 
 - Nur TCP und IPv4, kein UDP
-- Der Dienst wird aus der Portnummer abgeleitet, nicht am Gerät überprüft
+- Meldet sich ein Dienst nicht, wird er nur aus der Portnummer abgeleitet
+- Das Risiko ist eine grobe Einschätzung nach Dienst, keine Sicherheitsprüfung
 - Firewalls oder ein zu kurzer Timeout können offene Ports verbergen
-- Höchstens 1024 Adressen pro Durchlauf
+- Höchstens 1024 Adressen und 500.000 Prüfungen pro Durchlauf
 
 ## Nur mit Erlaubnis
 
