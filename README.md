@@ -1,3 +1,7 @@
+#Einleitung
+
+Ich habe dieses Projekt gewählt weil es mir selber weiterhilfen wird im Leben. 
+
 # netzcheck
 
 Findet offene TCP-Ports im eigenen Netzwerk, erklärt kurz, was dahintersteckt, und schreibt auf Wunsch einen Report als HTML oder JSON.
