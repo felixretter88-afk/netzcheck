@@ -2,7 +2,9 @@
 
 [![Tests](https://github.com/felixretter88-afk/netzcheck/actions/workflows/tests.yml/badge.svg)](https://github.com/felixretter88-afk/netzcheck/actions/workflows/tests.yml)
 
-Findet offene TCP-Ports im eigenen Netzwerk, erkennt Dienste, bewertet das Risiko und schreibt auf Wunsch einen Report als HTML oder JSON.
+Findet offene TCP-Ports im eigenen Netzwerk und erklärt verständlich, was sie bedeuten und was du tun kannst.
+
+![Das Ergebnis in netzcheck, mit erfundenen Geräten](vorschau.png)
 
 Braucht nur Python 3.9 oder neuer, keine weiteren Pakete.
 
@@ -12,12 +14,20 @@ Ich habe dieses Projekt gewählt weil es mir selber weiterhilfen wird im Leben.
 
 ## Was es kann
 
-- Zeigt Gerätenamen, wenn das Netzwerk welche liefert
+- Zeigt Gerätenamen, wenn das Netzwerk welche liefert, und schätzt sonst die Art des Geräts
 - Erkennt SSH, HTTP, FTP, SMTP, POP3, IMAP und VNC an ihrer Antwort
 - Teilt offene Ports in hohes, mittleres und niedriges Risiko ein
 - Vergleicht mit einem früheren Report und zeigt, was neu offen oder geschlossen ist
 
 ## Verwendung
+
+Ohne Angaben öffnet sich die Oberfläche im Browser:
+
+```bash
+python netzcheck.py
+```
+
+Sie läuft nur auf deinem PC und braucht kein Internet. Im Terminal geht es auch direkt:
 
 ```bash
 # Eigenen PC prüfen
@@ -49,6 +59,7 @@ Das Tool versucht, zu jedem Port eine normale TCP-Verbindung aufzubauen. Klappt 
 ## Grenzen
 
 - Nur TCP und IPv4, kein UDP
+- Geräte ohne offene Ports werden nicht angezeigt
 - Meldet sich ein Dienst nicht, wird er nur aus der Portnummer abgeleitet
 - Das Risiko ist eine grobe Einschätzung nach Dienst, keine Sicherheitsprüfung
 - Firewalls oder ein zu kurzer Timeout können offene Ports verbergen
@@ -66,4 +77,4 @@ python -m unittest -v
 
 ## Lizenz
 
-MIT, siehe [LICENSE](LICENSE). Erstellt mit Hilfe von Claude.
+MIT, siehe [LICENSE](LICENSE). Erstellt mit Hilfe von Claude. Icons: Lucide (ISC).

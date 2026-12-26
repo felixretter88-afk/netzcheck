@@ -1,9 +1,11 @@
 import contextlib
+import http.client
 import io
 import json
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -133,8 +135,13 @@ class ReportTests(unittest.TestCase):
 
     def test_escapes_html(self):
         results = netzcheck.add_details([("127.0.0.1", 22)], details=False)
-        results[0].update(name="<script>", banner="<script>")
-        self.assertNotIn("<script>", netzcheck.render_html(results, "<script>", "heute"))
+        attack = '"><script>alert(1)</script>'
+        results[0].update(name=attack, banner=attack)
+        page = netzcheck.render_html(results, attack, attack)
+        self.assertNotIn(attack, page)
+        self.assertNotIn("<script>alert", page)
+        self.assertEqual(page.count("<script"), 1)  # nur das eigene Skript
+        self.assertIn("&lt;script&gt;alert(1)", page)
 
     def test_writes_html(self):
         path = self.folder / "report.html"
@@ -168,6 +175,107 @@ class ReportTests(unittest.TestCase):
             path.write_text(text, encoding="utf-8")
             with self.subTest(text=text), self.assertRaises(ValueError):
                 netzcheck.load_report(path)
+
+
+class ViewTests(unittest.TestCase):
+    def test_guesses_kind(self):
+        cases = [
+            ("192.168.0.2", "drucker.local", set(), "printer"),
+            ("192.168.0.2", "mein-nas.fritz.box", {445}, "storage"),
+            ("192.168.0.2", "ananas.local", {445}, "unknown"),
+            ("192.168.0.2", "", {631}, "printer"),
+            ("192.168.0.1", "", {53, 80}, "router"),
+            ("127.0.0.1", "", {53}, "computer"),
+        ]
+        for host, name, ports, kind in cases:
+            with self.subTest(name=name, ports=ports):
+                self.assertEqual(netzcheck.kind_of(host, name, ports), kind)
+
+    def test_every_service_has_a_text(self):
+        for service in [*netzcheck.SERVICES, "unbekannt"]:
+            self.assertIn(service, netzcheck.TEXTS)
+
+    def test_empty_report(self):
+        self.assertIn("Keine offenen Ports gefunden", netzcheck.render_html([], "192.168.0.0/24", "heute"))
+
+
+class WebTests(unittest.TestCase):
+    def setUp(self):
+        self.server = netzcheck.create_server()
+        self.address = f"127.0.0.1:{self.server.server_port}"
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def ask(self, path, data=None, method="POST", **headers):
+        connection = http.client.HTTPConnection(self.address, timeout=5)
+        self.addCleanup(connection.close)
+        send = {"Content-Type": "application/json", "X-Netzcheck-Token": self.server.token}
+        send.update({key.replace("_", "-"): value for key, value in headers.items()})
+        connection.request(method, path, json.dumps(data or {}), send)
+        response = connection.getresponse()
+        return response.status, response.read().decode("utf-8"), response
+
+    def wait(self):
+        for _ in range(500):
+            state = json.loads(self.ask("/api/status")[1])
+            if state["phase"] not in netzcheck.RUNNING:
+                return state
+            time.sleep(0.01)
+        self.fail("Prüfung wird nicht fertig")
+
+    def test_page_has_policy_but_no_token(self):
+        status, page, response = self.ask("/", method="GET")
+        self.assertEqual(status, 200)
+        self.assertNotIn(self.server.token, page)
+        policy = response.getheader("Content-Security-Policy")
+        self.assertIn("default-src 'none'", policy)
+        self.assertNotIn("unsafe", policy)
+
+    def test_rejects_foreign_requests(self):
+        self.assertEqual(self.ask("/", method="GET", Host="boese.example")[0], 403)
+        self.assertEqual(self.ask("/api/info", Host="boese.example")[0], 403)
+        self.assertEqual(self.ask("/api/info", Origin="http://boese.example")[0], 403)
+        self.assertEqual(self.ask("/api/info", X_Netzcheck_Token="falsch")[0], 403)
+        self.assertEqual(self.ask("/api/info", method="GET")[0], 405)
+
+    def test_rejects_large_body(self):
+        self.assertEqual(self.ask("/api/compare", Content_Length=str(netzcheck.MAX_BODY + 1))[0], 413)
+
+    def test_rejects_public_target(self):
+        status, text, _ = self.ask("/api/start", {"target": "8.8.8.8"})
+        self.assertEqual(status, 400)
+        self.assertIn("Nur private Netze", text)
+        self.assertEqual(self.server.job.phase, "idle")
+
+    def test_scan_and_compare_with_run_before(self):
+        fake = FakeServer(b"SSH-2.0-Test\r\n")
+        self.addCleanup(fake.close)
+        options = {"target": "127.0.0.1", "ports": "custom", "custom": str(fake.port)}
+        self.assertEqual(self.ask("/api/start", options)[0], 200)
+        self.assertEqual(len(self.wait()["found"]), 1)
+        self.assertIn("Dieser PC", json.loads(self.ask("/api/result")[1])["html"])
+        saved = json.loads(json.loads(self.ask("/api/export", {"format": "json"})[1])["content"])
+        self.assertEqual(saved["results"][0]["port"], fake.port)
+
+        fake.close()
+        self.ask("/api/start", options)
+        self.wait()
+        self.assertEqual(self.server.job.closed, [("127.0.0.1", fake.port)])
+
+    def test_cancel(self):
+        def slow(*_):
+            time.sleep(0.01)
+            return False
+
+        with mock.patch.object(netzcheck, "is_open", slow):
+            self.ask("/api/start", {"target": "192.168.0.0/24"})
+            self.assertEqual(self.ask("/api/start", {"target": "127.0.0.1"})[0], 409)
+            self.ask("/api/cancel")
+            self.assertEqual(self.wait()["phase"], "cancelled")
+        self.assertEqual(self.ask("/api/result")[0], 409)
 
 
 if __name__ == "__main__":
